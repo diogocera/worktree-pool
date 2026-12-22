@@ -33,6 +33,7 @@ description: Use when working in a Git repo that uses the `wt` worktree slot man
 | `wt list` | `ls` | Show every slot: status, branch, URL. |
 | `wt assign <BRANCH> [--base BASE]` | `a` | Put BRANCH into the first free slot. |
 | `wt release [SLOT]` | `r`, `free` | Reset the slot and return it to FREE. No SLOT = current worktree. |
+| `wt release --merged [--base BASE] [-n] [-y]` | | Release every slot whose branch is merged into the base (merge, fast-forward or squash). `-n` only lists. |
 | `wt path [SLOT]` | | Absolute path of the slot. |
 | `wt port [SLOT]` | | Dev port (3100 + slot number). |
 | `wt url [SLOT]` | | `http://localhost:<port>`. |
@@ -69,6 +70,7 @@ Pass the slot's port to whatever needs it, e.g. `PORT=$(wt port) bin/dev`, so pa
 
 - It first prints uncommitted/untracked files and unpushed commits, then asks `Continue? [y/N]` on stdin.
 - On an already-FREE slot it moves the slot to the base branch's current commit. It asks first only if the slot has uncommitted changes or commits on no branch.
+- For `release --merged`, run it with `--dry-run` first, show the user the list, and only run it for real (or with `--yes`) once they agree. `--yes` never touches slots with uncommitted changes.
 - **Never release a slot without the user's explicit OK**, and never pipe `y` into it on your own initiative.
 - Before asking, commit or stash anything worth keeping, and mention unpushed commits so the user can push first.
 - Don't release a slot with a running dev server; stop it first.
