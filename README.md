@@ -49,6 +49,7 @@ wt r                         # done: release the current slot
 | `wt list` | `ls` | Show each slot's status, branch and URL. |
 | `wt assign <BRANCH> [--base BASE]` | `a` | Assign BRANCH to the first free slot. |
 | `wt release [SLOT]` | `r`, `free` | Reset a slot and return it to FREE. |
+| `wt release --merged [--base BASE] [-n] [-y]` | | Release every slot whose branch is merged into the base. |
 | `wt path [SLOT]` | | Print the slot's absolute path. |
 | `wt port [SLOT]` | | Print the slot's port. |
 | `wt url [SLOT]` | | Print `http://localhost:<port>`. |
@@ -73,6 +74,15 @@ The base is `--base BASE`, else `$WT_BASE`, else `dev`.
 `wt release` is **destructive to uncommitted work**: it runs `git reset --hard` and `git clean -fd`, then detaches HEAD at the base branch (`$WT_BASE`, else `dev`). Before asking for confirmation it lists uncommitted and untracked files and any unpushed commits. The branch and its commits are kept.
 
 Releasing a slot that is already FREE updates it to the base branch's current commit. If the slot has uncommitted changes or commits on no branch, they are listed and confirmation is asked first.
+
+### `release --merged`
+
+`wt release --merged` frees every slot whose branch is merged into the base branch (`--base BASE`, else `$WT_BASE`, else `dev`), checking both the local branch and `origin/BASE`. It detects merge commits, fast-forwards and squash merges. Run `git fetch` first so merges made on the remote are seen.
+
+It lists the merged slots and asks once before releasing the clean ones. A slot with uncommitted changes gets its own confirmation, after its changes are listed. A branch with no commits that was never pushed also sits on the base, so it isn't counted as merged.
+
+- `--dry-run` / `-n`: only list.
+- `--yes` / `-y`: release clean slots without asking; slots with uncommitted changes are skipped.
 
 ## Ports
 

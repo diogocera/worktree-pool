@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="2.4.0"
+VERSION="2.5.0"
 DEFAULT_BASE="dev"
 DEFAULT_PORT_BASE=3100
 
@@ -88,6 +88,29 @@ Commands:
         wt release wt-3
         wt r              # from inside the worktree
 
+  release --merged [--base BASE] [--dry-run] [--yes]
+      Release every slot whose branch is merged into BASE ($WT_BASE,
+      else dev), locally or on origin. Merge commits, fast-forwards and
+      squash merges are all detected. Run 'git fetch' first to see
+      merges made on the remote.
+
+      Lists the merged slots, then asks once before releasing the clean
+      ones. A slot with uncommitted changes gets its own confirmation,
+      with the changes listed. Branches are kept.
+
+      A branch with no commits that was never pushed sits on BASE too;
+      it is not counted as merged.
+
+      Options:
+        --base BASE    Check against BASE instead of the default.
+        --dry-run, -n  Only list the merged slots.
+        --yes, -y      Release clean slots without asking; slots with
+                       uncommitted changes are skipped.
+
+      Examples:
+        git fetch && wt release --merged
+        wt r --merged --dry-run
+
   path [SLOT]
       Print the absolute path of a worktree.
 
@@ -169,6 +192,9 @@ Examples:
 
   # Feature is finished; recycle the slot
   wt release wt-3
+
+  # Recycle every slot whose branch is merged
+  git fetch && wt release --merged
 
 Important:
 
@@ -653,11 +679,20 @@ cmd_release() {
     return
   }
 
+  base="$(base_branch)"
+
+  free_slot "$slot" "$path" "$base"
+}
+
+# Discard the slot's changes and detach it at BASE, without claiming BASE
+# or deleting the branch that was checked out.
+free_slot() {
+  local slot="$1"
+  local path="$2"
+  local base="$3"
+
   git -C "$path" reset --hard
   git -C "$path" clean -fd
-
-  # Detach at the base branch without claiming it or deleting the feature branch.
-  base="$(base_branch)"
 
   if git show-ref --verify --quiet "refs/heads/$base"; then
     git -C "$path" switch --detach "$base"
@@ -669,6 +704,208 @@ cmd_release() {
 
   echo
   echo "$slot is now FREE (detached at $base)"
+}
+
+#
+# Merged-branch detection
+#
+
+# The refs a branch counts as merged into: the local base and origin's copy.
+merge_targets() {
+  local base="$1"
+
+  git show-ref --verify --quiet "refs/heads/$base" &&
+    printf '%s\n' "refs/heads/$base"
+
+  git show-ref --verify --quiet "refs/remotes/origin/$base" &&
+    printf '%s\n' "refs/remotes/origin/$base"
+
+  return 0
+}
+
+# True when the branch's tip is still where it was created, so it has no
+# commits of its own yet (e.g. a branch just made by `wt assign`).
+branch_never_moved() {
+  local branch="$1"
+  local first tip
+
+  first="$(git reflog show --format=%H "refs/heads/$branch" 2>/dev/null | tail -n 1)"
+  [[ -n "$first" ]] || return 1
+
+  tip="$(git rev-parse "refs/heads/$branch")"
+
+  [[ "$first" == "$tip" ]]
+}
+
+# Print how BRANCH was merged into one of TARGETS ("merged into X" or
+# "squash-merged into X"), or fail when it wasn't.
+merge_reason() {
+  local branch="$1"
+  shift
+
+  local target fork tree squash
+
+  for target in "$@"; do
+    [[ -n "$target" ]] || continue
+
+    if git merge-base --is-ancestor "refs/heads/$branch" "$target"; then
+      # A fresh, never-pushed branch sits on the base too; it isn't merged.
+      if ! git rev-parse --quiet --verify "refs/heads/$branch@{u}" >/dev/null &&
+         branch_never_moved "$branch"; then
+        continue
+      fi
+
+      printf 'merged into %s\n' "${target#refs/*/}"
+      return 0
+    fi
+
+    # Squash merge: build one commit holding the branch's whole change on top
+    # of the fork point, and check that the target already has that patch.
+    fork="$(git merge-base "refs/heads/$branch" "$target" 2>/dev/null)" || continue
+    tree="$(git rev-parse "refs/heads/$branch^{tree}")"
+    squash="$(git commit-tree "$tree" -p "$fork" -m squash 2>/dev/null)" || continue
+
+    if [[ "$(git cherry "$target" "$squash")" == "- "* ]]; then
+      printf 'squash-merged into %s\n' "${target#refs/*/}"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+cmd_release_merged() {
+  local base
+  local dry_run=0
+  local assume_yes=0
+  local answer
+
+  base="$(base_branch)"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --base)
+        [[ $# -ge 2 ]] ||
+          die "--base requires a branch name"
+
+        base="$2"
+        shift 2
+        ;;
+
+      --dry-run|-n)
+        dry_run=1
+        shift
+        ;;
+
+      --yes|-y)
+        assume_yes=1
+        shift
+        ;;
+
+      *)
+        die "unknown argument '$1'"
+        ;;
+    esac
+  done
+
+  local targets=()
+  local target
+
+  while IFS= read -r target; do
+    targets+=("$target")
+  done < <(merge_targets "$base")
+
+  [[ ${#targets[@]} -gt 0 ]] ||
+    die "base branch '$base' exists neither locally nor on origin"
+
+  local path slot branch reason status
+  local clean_slots=() clean_paths=()
+  local dirty_slots=() dirty_paths=()
+  local found=0
+
+  echo "Slots whose branch is merged into '$base':"
+  echo
+
+  while IFS= read -r path; do
+    [[ -n "$path" ]] || continue
+
+    branch="$(branch_for_path "$path")"
+    [[ -n "$branch" ]] || continue
+    [[ "$branch" != "$base" ]] || continue
+
+    reason="$(merge_reason "$branch" "${targets[@]}")" || continue
+
+    found=1
+    slot="$(basename "$path")"
+    status="$(git -C "$path" status --short --untracked-files=all 2>/dev/null || true)"
+
+    if [[ -n "$status" ]]; then
+      printf '  %-8s %-35s %s (has uncommitted changes)\n' "$slot" "$branch" "$reason"
+      dirty_slots+=("$slot")
+      dirty_paths+=("$path")
+    else
+      printf '  %-8s %-35s %s\n' "$slot" "$branch" "$reason"
+      clean_slots+=("$slot")
+      clean_paths+=("$path")
+    fi
+  done < <(worktree_paths)
+
+  if [[ "$found" -eq 0 ]]; then
+    echo "  (none)"
+    echo
+    echo "Run 'git fetch' first if branches were merged on the remote."
+    return
+  fi
+
+  echo
+
+  if [[ "$dry_run" -eq 1 ]]; then
+    echo "Dry run: nothing released."
+    return
+  fi
+
+  local i
+
+  if [[ ${#clean_slots[@]} -gt 0 ]]; then
+    answer="y"
+
+    if [[ "$assume_yes" -eq 0 ]]; then
+      echo "Releasing keeps the branches; only the slots are freed."
+      read -r -p "Release ${#clean_slots[@]} clean slot(s): ${clean_slots[*]}? [y/N] " answer
+    fi
+
+    if [[ "$answer" =~ ^[Yy]$ ]]; then
+      for i in "${!clean_slots[@]}"; do
+        free_slot "${clean_slots[$i]}" "${clean_paths[$i]}" "$base"
+      done
+    else
+      echo "Skipped clean slots."
+    fi
+  fi
+
+  # Slots with uncommitted work are confirmed one by one, never with --yes.
+  for i in "${!dirty_slots[@]}"; do
+    slot="${dirty_slots[$i]}"
+    path="${dirty_paths[$i]}"
+
+    echo
+    if [[ "$assume_yes" -eq 1 ]]; then
+      echo "$slot has uncommitted changes — skipped (release it with: wt release $slot)"
+      continue
+    fi
+
+    echo "$slot ($(branch_for_path "$path")) has uncommitted changes:"
+    echo
+    show_pending_changes "$path"
+
+    read -r -p "Destroy them and release $slot? [y/N] " answer
+
+    if [[ "$answer" =~ ^[Yy]$ ]]; then
+      free_slot "$slot" "$path" "$base"
+    else
+      echo "Skipped $slot."
+    fi
+  done
 }
 
 # Move an already-FREE slot to the current base branch commit.
@@ -826,8 +1063,15 @@ main() {
 
     release|free|r)
       shift
+
+      if [[ "${1:-}" == "--merged" ]]; then
+        shift
+        cmd_release_merged "$@"
+        return
+      fi
+
       [[ $# -le 1 ]] ||
-        die "usage: wt release [SLOT]"
+        die "usage: wt release [SLOT] | wt release --merged [--base BASE] [--dry-run] [--yes]"
 
       local slot
       slot="$(resolve_slot "$@")"
